@@ -912,7 +912,7 @@ def run_back(c, key, bid):
     # wo_a: every token tile of its group's XO rows, the next tile's in flight;
     # tuned at some widths (``plan.ardy_tiles``) a tile once its own tokens' XO
     # is in, its flags published at its end, wo_b taking it once every task did
-    ntiles = ardy_tiles(s, c["tuned"])
+    ntiles = ardy_tiles(s, c["tuned"], key.tp)
     per_tile = ntiles > 1
     hpc = heads // COMB_HEADS
     ccopy = flag_copy(c, bid, flag_stride(s * hpc))

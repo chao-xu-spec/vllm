@@ -401,8 +401,9 @@ def _check_layers(rank: int, tp: int, device) -> None:
     u8 = lambda t: t.view(torch.uint8)  # noqa: E731
     runner = DSV41MonoLayer(tp, rank, get_tp_group().cpu_group, device)
     # the tuned builds' reference (``MonoBuild.generic``): at TP2 the ratio-2
-    # steps take the tuned paths, 12 rows the small-width ones, 36 a partial
-    # last token tile; their outputs must match the generic builds' bit for bit.
+    # steps take the tuned paths (at TP4 those of up to 24 rows), 12 rows the
+    # small-width ones, 36 a partial last token tile; their outputs must match
+    # the generic builds' bit for bit.
     generic = (
         DSV41MonoLayer(tp, rank, get_tp_group().cpu_group, device, generic=True)
         if runner.build(1, 2).tuned_front
@@ -422,7 +423,10 @@ def _check_layers(rank: int, tp: int, device) -> None:
     # ``moe.down_round_pipe``, which the random routing never reaches)
     for ratio, R, T, hot in (
         (1, 1, 6, False),
+        (2, 1, 6, False),
         (2, 2, 6, False),
+        (2, 3, 6, False),
+        (2, 4, 6, False),
         (2, 6, 6, False),
         (2, 8, 6, False),
         (2, 6, 6, True),

@@ -14,6 +14,7 @@ Peer regions alternate by e's parity; every rank runs the same launches, so
 the epochs agree across ranks.
 """
 
+import functools
 from dataclasses import dataclass
 
 import flydsl.compiler as flyc
@@ -49,12 +50,16 @@ from .common.ops import bf16_pair, butterfly, fp8_pack4, fresh, peer_bases, trac
 from .common.plan import first_task, key_tuple
 from .common.sync import Mailbox, preg, publish, sreg
 from .sources import SOURCES
+from .stages import gemv as stages_gemv
 from .stages import moe, seam
 from .stages.dims import Dims as StageDims
 from .stages.moe_shape import EXPERTS, SORT_NETS, TOPK, MoeBuild, route_shape
 
 _STREAM = fx.Stream(None)
 MAX_TOKENS = 48
+# At TP4 the tuned build serves steps of up to this many rows (1 - 4 requests
+# with 5 DSpark drafts); wider steps keep the generic code.
+TP4_TUNED_MAX_ROWS = 24
 X_WORDS = HIDDEN // 4
 X_GROUPS = HIDDEN // 32
 SLICES = seam.SLICES  # 160
@@ -77,6 +82,29 @@ EPOCH_WORDS = EPOCH_COUNTERS + COUNTER_WORDS
 # step with one token tile.
 K2_SEAM_POINT = mb_back.BACK_POINTS
 K2_POINTS = K2_SEAM_POINT + 3 + len(moe.TL_STAGES) + len(moe.TL_UG_POINTS)
+
+
+def _reread_cached(body):
+    """Trace a tuned TP4 build's re-read weight streams (router gate, routed
+    e8m0 scales, shared and seam FP8 GEMV rows) with the default cache policy:
+    the NT hint bypasses the MALL, so a second reader misses. Routed FP4 tiles
+    (`common.mx`, read once) and every other build keep NT."""
+
+    @functools.wraps(body)
+    def run(key, *args, **kwargs):
+        if not (key.tuned and key.tp == 4):
+            return body(key, *args, **kwargs)
+        mods = (moe, stages_gemv)
+        saved = [m.CM_NT for m in mods]
+        for m in mods:
+            m.CM_NT = 0
+        try:
+            return body(key, *args, **kwargs)
+        finally:
+            for m, nt in zip(mods, saved):
+                m.CM_NT = nt
+
+    return run
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,13 +132,14 @@ class MonoBuild:
 
     @property
     def tuned(self) -> bool:
-        """A target layer of compress ratio 2 at TP2 on gfx950: its tuned paths
-        are on (bit-exact against the generic ones). Its scratch layout is its
-        own (`scratch_layout`)."""
+        """A target layer of compress ratio 2 at TP2, or at TP4 for steps of at
+        most `TP4_TUNED_MAX_ROWS` rows, on gfx950: its tuned paths are on
+        (bit-exact against the generic ones). Its scratch layout is its own
+        (`scratch_layout`)."""
         return (
             not GFX942
             and not self.generic
-            and self.tp == 2
+            and (self.tp == 2 or (self.tp == 4 and self.tokens <= TP4_TUNED_MAX_ROWS))
             and self.ratio == 2
             and (self.experts, self.topk, self.ug_groups, self.swa_width)
             == (EXPERTS, TOPK, 2, WINDOW)
@@ -328,6 +357,7 @@ def _k1_lds(key: MonoBuild):
     return SeamLds, mb_front.front_lds(s, Dims(key.tp))
 
 
+@_reread_cached
 @traced
 def _k1_body(
     key: MonoBuild, seam_view, front_view, A: dict, ep_of, tid=None, fused=None
@@ -693,6 +723,7 @@ def _seam_lds(s, tuned=False):
     return SeamLds
 
 
+@_reread_cached
 @traced
 def run_ffn(
     key: MonoBuild,
@@ -882,6 +913,7 @@ def run_ffn(
     mb_back.epoch_end(end, a["epoch"], ep, reset)
 
 
+@_reread_cached
 @traced
 def _k2_body(key: MonoBuild, lds, A: dict, ep, fuse=False):
     s, tp = key.tokens, key.tp
