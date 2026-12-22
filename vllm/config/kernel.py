@@ -391,6 +391,14 @@ class AmdKernelsConfig:
     replicated shared-expert weights so the MoE block needs no TP all-gather
     or reduce-scatter. Requires expert parallelism without EPLB."""
 
+    ergo_fused_ep_rebalance: bool = False
+    """With `ergo_fused_ep_prefill`: move routed experts between the EP ranks
+    while serving, so that the ranks work about the same number of routes on
+    the fused-EP steps (dynamic expert load balancing from the routes of the
+    server's own traffic; see `vllm.models.ergo.amd.ops.expert_rebalance`). A
+    rebalance blocks one prefill step for a few seconds. Ignored with
+    `monokernel_tp_experts`."""
+
     ergo_fused_ep_shared_mxfp8: bool = False
     """With `ergo_fused_ep_prefill` on MX-capable ROCm hardware (CDNA4+), store
     the replicated prefill shared expert as preshuffled MXFP8 and quantize its

@@ -66,6 +66,7 @@ from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
+from .ops.expert_rebalance import ExpertRebalancer, RebalancedLayer
 from .ops.moe import (
     ROUTES,
     AkrExperts,
@@ -99,6 +100,21 @@ def fused_ep_prefill_enabled(vllm_config: VllmConfig) -> bool:
         logger.warning("Ergo ergo_fused_ep_prefill is ignored: unsupported with EPLB.")
         return False
     return True
+
+
+def fused_ep_rebalance_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether the `moe_fused_ep` route rebalances its experts over the ranks."""
+    kernel_config = vllm_config.kernel_config
+    if not kernel_config.amd_kernels.ergo_fused_ep_rebalance:
+        return False
+    if not fused_ep_prefill_enabled(vllm_config):
+        reason = "it needs ergo_fused_ep_prefill"
+    elif kernel_config.monokernel_tp_experts:
+        reason = "monokernel_tp_experts keeps its own slices of the experts"
+    else:
+        return True
+    logger.warning("Ergo ergo_fused_ep_rebalance is ignored: %s.", reason)
+    return False
 
 
 def fused_ep_shared_mxfp8_enabled(vllm_config: VllmConfig) -> bool:
@@ -458,6 +474,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             "moe_fused_ep"
         )
         self.use_fused_ep_shared_mxfp8 = fused_ep_shared_mxfp8_enabled(vllm_config)
+        self.use_fused_ep_rebalance = fused_ep_rebalance_enabled(vllm_config)
+        self.rebalanced: RebalancedLayer | None = None
         self.overlap_shared = False
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -557,6 +575,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                     self.shared_act_fn,
                     prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
                 )
+                if self.use_fused_ep_rebalance:
+                    self.rebalanced = ExpertRebalancer.add_moe(self)
 
     @property
     def _expert_slot_map(self) -> torch.Tensor | None:
@@ -675,12 +695,17 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         dropped with the stream's padding."""
         assert self.akr_fused_ep is not None
         x = x.contiguous()
+        if self.rebalanced is not None:
+            # May renumber the experts of every layer, before any routing.
+            self.rebalanced.begin()
         router_logits, _ = self.gate(x)
         topk_weights, topk_ids = self.experts.router.select_experts(
             hidden_states=x,
             router_logits=router_logits,
             topk_indices_dtype=torch.int32,
         )
+        if self.rebalanced is not None:
+            self.rebalanced.record(topk_ids)
         routed = self.akr_fused_ep(x, topk_weights, topk_ids, self.eps)
         if self.replicated_shared is not None:
             shared = self.replicated_shared(x, self.shared_act_fn)

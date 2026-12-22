@@ -535,6 +535,10 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     at TP8: about 0.5 GiB for the fused-EP pool, plus about 15.8 GiB for the BF16
     shared-expert copy, or about 8.1 GiB with `"ergo_fused_ep_shared_mxfp8": true`
     (preshuffled MXFP8 weights and activations, CDNA4+ only, off by default).
+    With `"ergo_fused_ep_rebalance": true` the routed experts are also moved between
+    the ranks while serving, from the routes of the server's own traffic, so that the
+    ranks work about the same number of routes on those steps (off by default; a
+    rebalance blocks one prefill step for a few seconds).
     A step replayed from a CUDA graph takes the path chosen for the graph's captured
     size: a step below `VLLM_RESIDUAL_SP_MIN_TOKENS` that is padded up to a captured
     size at or above it runs sharded.

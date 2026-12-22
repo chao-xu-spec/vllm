@@ -148,6 +148,8 @@ def _dummy_vllm_config(
     enable_eplb: bool = False,
     ergo_fused_ep_prefill: bool = False,
     ergo_fused_ep_shared_mxfp8: bool = False,
+    ergo_fused_ep_rebalance: bool = False,
+    monokernel_tp_experts: bool = False,
     amd_kernels_enabled: bool = True,
 ) -> SimpleNamespace:
     parallel_config = SimpleNamespace(
@@ -164,10 +166,13 @@ def _dummy_vllm_config(
         enabled=amd_kernels_enabled,
         ergo_fused_ep_prefill=ergo_fused_ep_prefill,
         ergo_fused_ep_shared_mxfp8=ergo_fused_ep_shared_mxfp8,
+        ergo_fused_ep_rebalance=ergo_fused_ep_rebalance,
     )
     return SimpleNamespace(
         parallel_config=parallel_config,
-        kernel_config=SimpleNamespace(amd_kernels=akr),
+        kernel_config=SimpleNamespace(
+            amd_kernels=akr, monokernel_tp_experts=monokernel_tp_experts
+        ),
         additional_config={},
     )
 
@@ -175,6 +180,7 @@ def _dummy_vllm_config(
 def test_fused_ep_prefill_config_gating(monkeypatch):
     from vllm.models.ergo.amd.moe import (
         fused_ep_prefill_enabled,
+        fused_ep_rebalance_enabled,
         fused_ep_shared_mxfp8_enabled,
     )
 
@@ -197,6 +203,15 @@ def test_fused_ep_prefill_config_gating(monkeypatch):
         _dummy_vllm_config(ergo_fused_ep_shared_mxfp8=True)
     )
     assert not fused_ep_shared_mxfp8_enabled(_dummy_vllm_config())
+    rebalance = partial(_dummy_vllm_config, ergo_fused_ep_rebalance=True)
+    assert not fused_ep_rebalance_enabled(
+        _dummy_vllm_config(ergo_fused_ep_prefill=True)
+    )
+    assert fused_ep_rebalance_enabled(rebalance(ergo_fused_ep_prefill=True))
+    assert not fused_ep_rebalance_enabled(rebalance())
+    assert not fused_ep_rebalance_enabled(
+        rebalance(ergo_fused_ep_prefill=True, monokernel_tp_experts=True)
+    )
 
     monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "INT4")
     assert not fused_ep_prefill_enabled(_dummy_vllm_config(ergo_fused_ep_prefill=True))
@@ -525,6 +540,14 @@ class FusedEpProbe:
     def fused_ep_calls(self) -> int:
         return FusedEpProbe._calls
 
+    def rebalance_experts(self) -> int:
+        """Rebalances now on any gain (collective: call it on every rank);
+        the number of experts moved."""
+        from vllm.models.ergo.amd.ops.expert_rebalance import ExpertRebalancer
+
+        assert ExpertRebalancer._instance is not None
+        return ExpertRebalancer._instance.rebalance(min_gain=0.0)
+
 
 # Ergo's released layout (MXFP4 experts, 256 experts: 32 a rank at EP8, the
 # shape amd_kernels' fused EP kernel is built for), one dense and one MoE
@@ -538,7 +561,8 @@ _FUSED_EP_PROMPT_LENS = (515, 8201)
 def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatch):
     """TP8 + EP on Ergo's MoE shape: sharded prefill with `amd_kernels` fused
     EP (BF16 replicated shared expert) scores prompts as the staged path
-    (all-gather, experts, reduce-scatter) does."""
+    (all-gather, experts, reduce-scatter) does, also after
+    `ergo_fused_ep_rebalance` has moved experts between the ranks."""
     import json
 
     from tests.models.ergo.amd import mono_reference as M
@@ -561,7 +585,8 @@ def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatc
         max_tokens=1, temperature=0.0, prompt_logprobs=0, detokenize=False
     )
     outputs = {}
-    for fused in (False, True):
+    for fused, rebalance in ((False, False), (True, False), (True, True)):
+        akr = {"ergo_fused_ep_prefill": fused, "ergo_fused_ep_rebalance": rebalance}
         with vllm_runner(
             str(tmp_path),
             tensor_parallel_size=8,
@@ -570,7 +595,7 @@ def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatc
             worker_extension_cls=f"{__name__}.FusedEpProbe",
             skip_tokenizer_init=True,
             moe_backend="aiter",
-            kernel_config={"amd_kernels": {"ergo_fused_ep_prefill": fused}},
+            kernel_config={"amd_kernels": akr},
             max_model_len=8320,
             max_num_batched_tokens=8320,
             enable_prefix_caching=False,
@@ -579,9 +604,16 @@ def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatc
         ) as llm:
             routed = llm.llm.collective_rpc("fused_ep_layers")
             assert routed == [fused] * 8, routed
+            if rebalance:
+                # Enough fused-EP steps to sample the routes of four.
+                for prompt in prompts * 12:
+                    llm.llm.generate([prompt], params)
+                moved = llm.llm.collective_rpc("rebalance_experts")
+                assert moved[0] > 0 and moved == moved[:1] * 8, moved
             # One prompt a step: each step's rows a rank are its own case.
             outs = [llm.llm.generate([p], params)[0] for p in prompts]
             calls = llm.llm.collective_rpc("fused_ep_calls")
             assert all((n > 0) is fused for n in calls), calls
-            outputs[fused] = _prompt_logprobs(outs)
-    _assert_close(outputs[False], outputs[True])
+            outputs[fused, rebalance] = _prompt_logprobs(outs)
+    _assert_close(outputs[False, False], outputs[True, False])
+    _assert_close(outputs[False, False], outputs[True, True])
